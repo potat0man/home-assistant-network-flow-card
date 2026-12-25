@@ -8,7 +8,7 @@
  * a Lovelace resource of type "JavaScript Module".
  */
 
-const CARD_VERSION = "2026.09.06.2054";
+const CARD_VERSION = "2026.12.25.0632";
 
 const DEFAULTS = {
   width: 520,
