@@ -66,23 +66,27 @@ function normType(raw) {
   return has(TYPE_ICON, type) ? type : "default";
 }
 
+// "Mbit/s", "Mbps", "MB/s", "MiB/s" and so on. A small b is bits, a big one bytes.
+const RATE_UNIT = /^([kmgt]?)(i?)(b|bit|byte)s?(?:\/s|ps)$/i;
+
 // Everything is normalised to Mbit/s internally.
-const UNIT_TO_MBPS = {
-  "bit/s": 1e-6, "b/s": 1e-6, "bps": 1e-6,
-  "kbit/s": 1e-3, "kbps": 1e-3,
-  "Mbit/s": 1, "Mb/s": 1, "Mbps": 1,
-  "Gbit/s": 1e3, "Gb/s": 1e3, "Gbps": 1e3,
-  "B/s": 8e-6, "Bps": 8e-6,
-  "kB/s": 8e-3, "KB/s": 8e-3, "KiB/s": 8.192e-3,
-  "MB/s": 8, "MiB/s": 8.389,
-  "GB/s": 8e3, "GiB/s": 8589,
-};
+function unitToMbps(unit) {
+  const match = RATE_UNIT.exec(String(unit).trim());
+  if (!match) return 1;
+  const [, prefix, binary, base] = match;
+  const power = prefix ? "kmgt".indexOf(prefix.toLowerCase()) + 1 : 0;
+  const bits = base === "B" || base.toLowerCase() === "byte" ? 8 : 1;
+  return ((binary ? 1024 : 1000) ** power * bits) / 1e6;
+}
 
 const OFFLINE_STATES = new Set([
   "off", "unavailable", "unknown", "disconnected", "offline", "down", "not_home",
 ]);
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// An option that is empty, as the editor can leave it, means the default.
+const num = (v, fallback) => (v == null || v === "" || !isFinite(v) ? fallback : Number(v));
 
 function mkSensor(def) {
   if (!def) return null;
@@ -103,24 +107,79 @@ function readSensor(hass, sensor) {
   return { value: v * mult, unit };
 }
 
+// A rate can't be negative, but a derivative helper briefly says so when the
+// counter behind it starts again.
 function toMbps(reading) {
   if (reading.value == null) return null;
-  const u = reading.unit;
-  if (!u) return reading.value;
-  if (UNIT_TO_MBPS[u] != null) return reading.value * UNIT_TO_MBPS[u];
-  const key = Object.keys(UNIT_TO_MBPS).find(
-    (k) => k.toLowerCase() === String(u).toLowerCase()
-  );
-  return key ? reading.value * UNIT_TO_MBPS[key] : reading.value;
+  return Math.max(0, reading.value * (reading.unit ? unitToMbps(reading.unit) : 1));
 }
 
-function fmtRate(mbps) {
+// The number format from the user's Home Assistant profile.
+const NUMBER_LOCALE = { comma_decimal: "en-US", decimal_comma: "de", space_comma: "fr", quote_decimal: "de-CH", none: "en" };
+
+// One decimal below 10 and none above, because it has to fit in a circle.
+function fmtNumber(value, locale) {
+  const language = (locale && (NUMBER_LOCALE[locale.number_format] || locale.language)) || "en";
+  return value.toLocaleString(language, { maximumFractionDigits: value < 9.95 ? 1 : 0, useGrouping: false });
+}
+
+function fmtRate(mbps, locale) {
   if (mbps == null) return "—";
-  if (mbps < 0.001) return "0 Mbps";
-  if (mbps < 1) return `${(mbps * 1000).toFixed(0)} kbps`;
-  if (mbps < 100) return `${mbps.toFixed(1)} Mbps`;
-  if (mbps < 1000) return `${mbps.toFixed(0)} Mbps`;
-  return `${(mbps / 1000).toFixed(2)} Gbps`;
+  if (mbps < 0.00005) return "0 Mbps";
+  if (mbps < 0.9995) return `${fmtNumber(mbps * 1000, locale)} kbps`;
+  if (mbps < 999.5) return `${fmtNumber(mbps, locale)} Mbps`;
+  return `${fmtNumber(mbps / 1000, locale)} Gbps`;
+}
+
+const TO_MS = { s: 1000, "µs": 0.001, "μs": 0.001, us: 0.001 };
+
+function fmtLatency(reading, locale) {
+  if (reading.value == null) return "—";
+  return `${fmtNumber(reading.value * (TO_MS[reading.unit] || 1), locale)} ms`;
+}
+
+// Any entity, formatted like in the rest of Home Assistant.
+function fmtState(hass, sensor, unit) {
+  const st = hass.states[sensor.entity];
+  const raw = st && (sensor.attribute ? st.attributes[sensor.attribute] : st.state);
+  if (raw == null || raw === "unavailable" || raw === "unknown") return "—";
+  const number = String(raw).trim() === "" ? NaN : Number(raw);
+  const rounded = String(Math.round(number * 10) / 10);
+  if (sensor.attribute) {
+    return `${isFinite(number) ? rounded : raw}${unit ? ` ${unit}` : ""}`;
+  }
+  // Without a display precision a sensor can have any number of decimals.
+  const entry = hass.entities && hass.entities[sensor.entity];
+  const round = isFinite(number) && !(entry && entry.display_precision != null);
+  const shown = unit ? { ...st, attributes: { ...st.attributes, unit_of_measurement: unit } } : st;
+  return hass.formatEntityState(shown, round ? rounded : undefined);
+}
+
+// Put the nodes of a row as close as possible to where they want to be, at
+// least `gap` apart and between `lo` and `hi`. Nodes that want the same spot,
+// such as siblings under one parent, end up evenly spread around it.
+function placeRow(wants, gap, lo, hi) {
+  const order = wants.map((_, i) => i).sort((a, b) => wants[a] - wants[b] || a - b);
+  // With the gaps taken out, nodes only have to stay in order: whenever one
+  // would end up left of the group before it, both move to their average.
+  const groups = [];
+  order.forEach((node, rank) => {
+    let group = { sum: wants[node] - rank * gap, size: 1 };
+    while (groups.length) {
+      const before = groups[groups.length - 1];
+      if (before.sum / before.size < group.sum / group.size) break;
+      groups.pop();
+      group = { sum: before.sum + group.sum, size: before.size + group.size };
+    }
+    groups.push(group);
+  });
+  const xs = new Array(wants.length);
+  let rank = 0;
+  groups.forEach(({ sum, size }) => {
+    const x = clamp(sum / size, lo, hi - (wants.length - 1) * gap);
+    for (const last = rank + size; rank < last; rank++) xs[order[rank]] = x + rank * gap;
+  });
+  return xs;
 }
 
 function cubic(x1, y1, c1x, c1y, c2x, c2y, x2, y2) {
@@ -135,7 +194,128 @@ function esc(value) {
   return String(value).replace(/[&<>"']/g, (c) => ESCAPES[c]);
 }
 
+// ------------------------------------------------------------------ editor
+
+const TYPE_LABEL = {
+  www: "Internet",
+  wired_modem: "Wired modem",
+  wireless_modem: "Wireless modem",
+  router: "Router",
+  switch: "Switch",
+  ap: "Access point",
+  server: "Server",
+  pc: "PC",
+};
+
+const TEXT = { text: {} };
+const ENTITY = { entity: {} };
+const SENSOR = { entity: { filter: { domain: "sensor" } } };
+const number = (unit, options) => ({ number: { min: 0, mode: "box", unit_of_measurement: unit, ...options } });
+const SPEED = number("Mbit/s", { step: "any" });
+const PIXELS = number("px");
+const SECONDS = number("s", { min: 0.1, step: 0.1 });
+
+const NODE_FIELDS = {
+  id: { label: "ID, to use in links", required: true, selector: TEXT },
+  name: { label: "Name", selector: TEXT },
+  type: {
+    label: "Type",
+    selector: {
+      select: {
+        mode: "dropdown",
+        options: Object.keys(TYPE_LABEL).map((value) => ({ value, label: TYPE_LABEL[value] })),
+      },
+    },
+  },
+  level: { label: "Row, counting from 0 at the top", selector: number() },
+  download: { label: "Download rate", selector: SENSOR },
+  upload: { label: "Upload rate", selector: SENSOR },
+  latency: { label: "Latency", selector: SENSOR },
+  secondary: { label: "Extra value", selector: ENTITY },
+  secondary_unit: { label: "Unit of the extra value", selector: TEXT },
+  state: { label: "Entity that shows if it is online", selector: ENTITY },
+  entity: { label: "Entity to open when tapped", selector: ENTITY },
+  icon: { label: "Icon", selector: { icon: {} } },
+  color: { label: "Colour, for example #ef6c00", selector: TEXT },
+  max_speed: { label: "Full speed", selector: SPEED },
+};
+
+const LINK_FIELDS = {
+  from: { label: "From (ID)", required: true, selector: TEXT },
+  to: { label: "To (ID)", required: true, selector: TEXT },
+  label: { label: "Caption", selector: TEXT },
+  wireless: { label: "Wireless", selector: { boolean: {} } },
+  download: { label: "Download rate", selector: SENSOR },
+  upload: { label: "Upload rate", selector: SENSOR },
+  max_speed: { label: "Full speed", selector: SPEED },
+};
+
+const CARD_LABEL = {
+  title: "Title",
+  nodes: "Devices",
+  links: "Links between devices",
+  max_speed: "Full speed",
+  min_speed: "Idle below",
+  dots: "Dots per lane",
+  max_duration: "Slowest dot",
+  min_duration: "Fastest dot",
+  width: "Design width",
+  node_radius: "Circle radius",
+  row_gap: "Space between rows",
+  column_gap: "Space between columns",
+};
+
+const CARD_FORM = [
+  { name: "title", selector: TEXT },
+  {
+    name: "nodes",
+    required: true,
+    selector: { object: { multiple: true, label_field: "id", description_field: "name", fields: NODE_FIELDS } },
+  },
+  { name: "links", selector: { object: { multiple: true, fields: LINK_FIELDS } } },
+  {
+    name: "",
+    type: "expandable",
+    title: "Speed and layout",
+    icon: "mdi:tune",
+    flatten: true,
+    schema: [
+      {
+        name: "",
+        type: "grid",
+        schema: [
+          { name: "max_speed", selector: SPEED },
+          { name: "min_speed", selector: SPEED },
+          { name: "max_duration", selector: SECONDS },
+          { name: "min_duration", selector: SECONDS },
+          { name: "dots", selector: number(undefined, { max: 10 }) },
+          { name: "width", selector: PIXELS },
+          { name: "node_radius", selector: PIXELS },
+          { name: "row_gap", selector: PIXELS },
+          { name: "column_gap", selector: number("px", { min: -100 }) },
+        ],
+      },
+    ],
+  },
+];
+
 class NetworkFlowCard extends HTMLElement {
+  static getConfigForm() {
+    return {
+      schema: CARD_FORM,
+      computeLabel: ({ name }) => CARD_LABEL[name],
+      computeHelper: ({ name }) => (has(DEFAULTS, name) ? `Default: ${DEFAULTS[name]}` : undefined),
+      assertConfig: (config) => {
+        const rates = [...(config.nodes || []), ...(config.links || [])].flatMap((item) =>
+          ["download", "upload", "latency", "secondary"].map((key) => item && item[key])
+        );
+        if (rates.some((rate) => rate && typeof rate === "object")) {
+          throw new Error("Sensors with a unit, multiplier or attribute of their own can only be edited in YAML.");
+        }
+      },
+    };
+  }
+
   static getStubConfig() {
     return {
       type: "custom:network-flow-card",
@@ -168,16 +348,19 @@ class NetworkFlowCard extends HTMLElement {
       throw new Error("network-flow-card: 'nodes' must be a non-empty list");
     }
 
-    const opts = { ...DEFAULTS, ...config };
+    const opts = { ...config };
+    Object.keys(DEFAULTS).forEach((key) => {
+      opts[key] = num(config[key], DEFAULTS[key]);
+    });
 
     const nodes = config.nodes.map((n, i) => {
-      if (!n.id) throw new Error(`network-flow-card: node #${i + 1} has no 'id'`);
+      if (!n || n.id == null || n.id === "") throw new Error(`network-flow-card: node #${i + 1} has no 'id'`);
       const type = normType(n.type);
       return {
-        id: n.id,
-        name: n.name || n.id,
+        id: String(n.id),
+        name: n.name || String(n.id),
         type,
-        level: Number(n.level == null ? 0 : n.level),
+        level: num(n.level, 0),
         icon: n.icon || TYPE_ICON[type] || "mdi:lan-connect",
         color: n.color || COLORS[type] || COLORS.default,
         download: mkSensor(n.download),
@@ -187,17 +370,24 @@ class NetworkFlowCard extends HTMLElement {
         secondary_unit: n.secondary_unit || "",
         state_entity: n.state || null,
         entity: n.entity || null,
-        max_speed: Number(n.max_speed == null ? opts.max_speed : n.max_speed),
+        max_speed: num(n.max_speed, opts.max_speed),
       };
     });
 
-    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const byId = new Map();
+    nodes.forEach((n) => {
+      if (byId.has(n.id)) throw new Error(`network-flow-card: two nodes have the id '${n.id}'`);
+      byId.set(n.id, n);
+    });
 
     const links = (config.links || []).map((l, i) => {
-      const from = byId.get(l.from);
-      const to = byId.get(l.to);
+      let from = byId.get(String(l.from));
+      let to = byId.get(String(l.to));
       if (!from) throw new Error(`network-flow-card: link #${i + 1} 'from: ${l.from}' is not a known node id`);
       if (!to) throw new Error(`network-flow-card: link #${i + 1} 'to: ${l.to}' is not a known node id`);
+      if (from === to) throw new Error(`network-flow-card: link #${i + 1} connects '${l.from}' to itself`);
+      // Links are drawn from the top down, whichever way round they are written.
+      if (from.level > to.level) [from, to] = [to, from];
 
       let download = mkSensor(l.download);
       let upload = mkSensor(l.upload);
@@ -218,7 +408,7 @@ class NetworkFlowCard extends HTMLElement {
         explicit,
         label: l.label || null,
         wireless: !!l.wireless,
-        max_speed: Number(l.max_speed == null ? Math.max(from.max_speed, to.max_speed) : l.max_speed),
+        max_speed: num(l.max_speed, Math.max(from.max_speed, to.max_speed)),
       };
     });
 
@@ -254,16 +444,26 @@ class NetworkFlowCard extends HTMLElement {
     // Home Assistant hands every card a fresh hass object on every state
     // change anywhere in the system. Repainting the whole diagram each time
     // is wasted work, so only redraw when an entity this card draws moved.
-    if (prev && !this._tracked.some((id) => prev.states[id] !== hass.states[id])) {
+    // The formatter is replaced when the language or a display precision changes.
+    if (
+      prev &&
+      prev.formatEntityState === hass.formatEntityState &&
+      !this._tracked.some((id) => prev.states[id] !== hass.states[id])
+    ) {
       return;
     }
     this._updateValues();
   }
 
+  // In rows of 50 px, for the masonry view.
   getCardSize() {
-    if (!this._config) return 6;
-    const levels = new Set(this._config.nodes.map((n) => n.level));
-    return levels.size + 2;
+    if (!this._size) return 6;
+    return Math.ceil(this._size.H / 50) + (this._config.title ? 1 : 0);
+  }
+
+  // For the sections view.
+  getGridOptions() {
+    return { columns: 12, min_columns: 6 };
   }
 
   connectedCallback() {
@@ -299,7 +499,7 @@ class NetworkFlowCard extends HTMLElement {
     // Centre-to-centre spacing of neighbours in a row: a node box plus the
     // configured gap, but never so tight that the circles themselves touch
     // (which a large node_radius or a negative column_gap would otherwise do).
-    const minGap = Math.max(2 * R + 8, NODE_WIDTH + Number(cfg.column_gap));
+    const minGap = Math.max(2 * R + 8, NODE_WIDTH + cfg.column_gap);
     const W = Math.max(cfg.width, widest * minGap);
 
     // A node whose only link to an earlier level is shared with a sibling
@@ -308,13 +508,10 @@ class NetworkFlowCard extends HTMLElement {
     // happens to put it — otherwise one child can land dead straight below
     // the parent while the other bends, making a perfectly symmetric mesh
     // read as lopsided. So each row (after the first) is positioned from the
-    // barycenter of each node's already-placed parents, with tied targets
-    // (siblings sharing the same parent set) spread evenly around that
-    // shared point instead of stacking to one side.
+    // barycenter of each node's already-placed parents.
     const parentsOf = new Map(cfg.nodes.map((n) => [n.id, []]));
     cfg.links.forEach((l) => {
       if (l.from.level < l.to.level) parentsOf.get(l.to.id).push(l.from);
-      else if (l.to.level < l.from.level) parentsOf.get(l.from.id).push(l.to);
     });
 
     let y = 14;
@@ -330,41 +527,9 @@ class NetworkFlowCard extends HTMLElement {
           : fallback[i];
       });
 
-      // Siblings that share the same target fan out evenly around it.
-      const groups = new Map();
-      want.forEach((w, i) => {
-        const k = Math.round(w * 100) / 100;
-        if (!groups.has(k)) groups.set(k, []);
-        groups.get(k).push(i);
-      });
-      const spread = new Array(row.length);
-      groups.forEach((idxs, target) => {
-        idxs.forEach((idx, pos) => {
-          spread[idx] = target + minGap * (pos - (idxs.length - 1) / 2);
-        });
-      });
-
-      // Resolve any remaining overlap between different targets left-to-right.
-      const order = row.map((_, i) => i).sort((a, b) => spread[a] - spread[b] || a - b);
-      const xs = new Array(row.length);
-      let last = -Infinity;
-      order.forEach((idx) => {
-        const x = Math.max(spread[idx], last + minGap);
-        xs[idx] = x;
-        last = x;
-      });
-
-      // Keep the row's own span on-stage without re-centering it on the
-      // full card width, which would undo the symmetry just computed.
-      const pad = minGap / 2;
-      const lo = Math.min(...xs);
-      const hi = Math.max(...xs);
-      let shift = 0;
-      if (lo < pad) shift = pad - lo;
-      else if (hi > W - pad) shift = W - pad - hi;
-
+      const xs = placeRow(want, minGap, minGap / 2, W - minGap / 2);
       row.forEach((n, i) => {
-        n.x = xs[i] + shift;
+        n.x = xs[i];
         n.y = cy;
       });
       y += 2 * R + 8 + 18 + statLines * 16 + cfg.row_gap;
@@ -387,10 +552,9 @@ class NetworkFlowCard extends HTMLElement {
       const x1 = a.x + dir * inset;
       const x2 = b.x - dir * inset;
       return {
-        lateral: true,
         down: cubic(x1, a.y - L, x1, a.y - L, x2, b.y - L, x2, b.y - L),
         up: cubic(x1, a.y + L, x1, a.y + L, x2, b.y + L, x2, b.y + L),
-        mid: { x: (x1 + x2) / 2, y: a.y - L - 12 },
+        label: { place: "above", x: (x1 + x2) / 2, y: a.y - L - 3 },
       };
     }
 
@@ -419,11 +583,15 @@ class NetworkFlowCard extends HTMLElement {
     const ux1 = a.x + L;
     const ux2 = b.x + L;
 
+    // Just above the lower node there is nothing but this link's own lanes,
+    // unless other links end there as well.
+    const alone = cfg.links.filter((l) => l.to === b && l.from.level < b.level).length === 1;
     return {
-      lateral: false,
       down: elbow(dx1, dx2),
       up: elbow(ux1, ux2),
-      mid: { x: (a.x + b.x) / 2, y: y1 + lead + bendH / 2 },
+      label: alone
+        ? { place: "end", x: b.x, y: y2 - 3 }
+        : { place: "middle", x: (a.x + b.x) / 2, y: y1 + lead + bendH / 2 },
     };
   }
 
@@ -468,10 +636,8 @@ class NetworkFlowCard extends HTMLElement {
     const g = this._linkGeometry(link);
     link._geom = g;
     const cls = `lane${link.wireless ? " wireless" : ""}`;
-    // Flow dots use the same technique as the HA energy card: a tiny circle
-    // riding an <mpath> reference to the lane's own path, sized with a
-    // non-scaling stroke so it stays a crisp fixed-size dot however far the
-    // card scales its stage to fit the column.
+    // Flow dots use the same technique as the HA energy card: a small circle
+    // riding an <mpath> reference to the lane's own path.
     const dots = (dir) => {
       const out = [];
       const pathId = `lane-${link.idx}-${dir}`;
@@ -480,7 +646,7 @@ class NetworkFlowCard extends HTMLElement {
           ? ' keyPoints="1;0" keyTimes="0;1" calcMode="linear"'
           : "";
         out.push(
-          `<circle class="dot ${dir}" r="1" vector-effect="non-scaling-stroke" data-dir="${dir}" data-i="${i}">` +
+          `<circle class="dot ${dir}" r="2.6" data-dir="${dir}">` +
             `<animateMotion dur="4s" begin="0s" repeatCount="indefinite"${rev}>` +
               `<mpath xlink:href="#${pathId}"></mpath>` +
             `</animateMotion>` +
@@ -501,9 +667,9 @@ class NetworkFlowCard extends HTMLElement {
 
   _linkLabelMarkup(link) {
     if (!link.explicit && !link.label) return "";
-    const g = link._geom;
+    const { place, x, y } = link._geom.label;
     return (
-      `<div class="link-label" data-key="${link.idx}" style="left:${g.mid.x}px;top:${g.mid.y}px">` +
+      `<div class="link-label ${place}" data-key="${link.idx}" style="left:${x}px;top:${y}px">` +
         (link.label ? `<span class="link-name">${esc(link.label)}</span>` : "") +
         (link.explicit
           ? `<span class="rate down" data-role="down">—</span>` +
@@ -566,6 +732,7 @@ class NetworkFlowCard extends HTMLElement {
       node.entity ||
       node.state_entity ||
       (node.download && node.download.entity) ||
+      (node.upload && node.upload.entity) ||
       (node.latency && node.latency.entity) ||
       (node.secondary && node.secondary.entity) ||
       null
@@ -648,19 +815,16 @@ class NetworkFlowCard extends HTMLElement {
 
       if (els.latency) {
         const r = readSensor(hass, n.latency);
-        els.latency.textContent = r.value == null ? "—" : `${Math.round(r.value)} ms`;
+        els.latency.textContent = fmtLatency(r, hass.locale);
       }
       if (els.download) {
-        els.download.textContent = fmtRate(toMbps(readSensor(hass, n.download)));
+        els.download.textContent = fmtRate(toMbps(readSensor(hass, n.download)), hass.locale);
       }
       if (els.upload) {
-        els.upload.textContent = fmtRate(toMbps(readSensor(hass, n.upload)));
+        els.upload.textContent = fmtRate(toMbps(readSensor(hass, n.upload)), hass.locale);
       }
       if (els.secondary || els.secondaryInside) {
-        const st = hass.states[n.secondary.entity];
-        const val = st ? st.state : null;
-        const unit = n.secondary_unit || (st && st.attributes.unit_of_measurement) || "";
-        const text = val == null ? "—" : `${val}${unit ? " " + unit : ""}`;
+        const text = fmtState(hass, n.secondary, n.secondary_unit);
         if (els.secondary) els.secondary.textContent = text;
         if (els.secondaryInside) els.secondaryInside.textContent = text;
       }
@@ -687,7 +851,7 @@ class NetworkFlowCard extends HTMLElement {
       const mbps = dead ? 0 : toMbps(readSensor(this._hass, sensor));
       const lane = els[dir];
 
-      if (lane.label) lane.label.textContent = fmtRate(mbps);
+      if (lane.label) lane.label.textContent = fmtRate(mbps, this._hass.locale);
 
       const active = mbps != null && mbps >= this._config.min_speed;
       lane.path.classList.toggle("idle", !active);
@@ -706,7 +870,7 @@ class NetworkFlowCard extends HTMLElement {
 
       lane.dots.forEach((d) => {
         d.setAttribute("opacity", "1");
-        d.style.strokeWidth = (3.2 + ratio * 2.4).toFixed(2);
+        d.setAttribute("r", (2.6 + ratio * 1.2).toFixed(2));
       });
 
       // Only touch the animation when the rate has moved meaningfully,
@@ -745,9 +909,14 @@ class NetworkFlowCard extends HTMLElement {
     if (!vp || !stage || !this._size) return;
     const avail = vp.clientWidth;
     if (!avail) return;
-    const scale = clamp(avail / this._size.W, 0.4, 1.5);
-    stage.style.transform = `scale(${scale})`;
-    vp.style.height = `${this._size.H * scale}px`;
+    const { W, H } = this._size;
+    // Smaller than this nobody can read it, so a wide network scrolls instead.
+    const scale = clamp(avail / W, 0.4, 1.5);
+    const spare = avail - W * scale;
+    stage.style.transform = `translateX(${Math.max(0, spare / 2)}px) scale(${scale})`;
+    vp.style.height = `${H * scale}px`;
+    vp.style.overflowX = spare < -1 ? "auto" : "hidden";
+    vp.scrollLeft = Math.max(0, -spare / 2);
   }
 
   // ---------------------------------------------------------------- styles
@@ -756,8 +925,7 @@ class NetworkFlowCard extends HTMLElement {
     // Visual language borrowed straight from HA's own Energy Distribution
     // card: a bordered circle per node with its icon + value stacked inside,
     // a muted label underneath, and flow lines that run straight out of a
-    // node, bend once, and run straight into the next — with a small solid
-    // dot (non-scaling stroke, exactly like the energy card's flow dots)
+    // node, bend once, and run straight into the next — with small solid dots
     // riding each lane to show live throughput.
     return `
       :host { display: block; --mdc-icon-size: 24px; }
@@ -778,15 +946,14 @@ class NetworkFlowCard extends HTMLElement {
       .lane.wireless { stroke-dasharray: 5 5; opacity: 0.45; }
       .lane.idle { opacity: 0.16; }
 
-      .dot { stroke-width: 3.2px; }
-      .dot.down { fill: var(--nfc-down-color, #2196f3); stroke: var(--nfc-down-color, #2196f3); }
-      .dot.up { fill: var(--nfc-up-color, #ff9800); stroke: var(--nfc-up-color, #ff9800); }
+      .dot.down { fill: var(--nfc-down-color, #2196f3); }
+      .dot.up { fill: var(--nfc-up-color, #ff9800); }
 
       .node {
         position: absolute;
         width: ${NODE_WIDTH}px;
         margin-left: ${-NODE_WIDTH / 2}px;
-        margin-top: -30px;
+        margin-top: ${-this._config.node_radius}px;
         text-align: center;
         transition: opacity 180ms ease;
       }
@@ -818,10 +985,12 @@ class NetworkFlowCard extends HTMLElement {
         align-items: center;
         justify-content: center;
         gap: 1px;
+        max-width: calc(100% - 8px);
         font-size: 9px;
         line-height: 11px;
         white-space: nowrap;
       }
+      .rate-line > span { overflow: hidden; text-overflow: ellipsis; }
       .rate-line ha-icon.small { --mdc-icon-size: 10px; width: 10px; height: 10px; }
       .rate-line.down { color: var(--nfc-down-color, #2196f3); }
       .rate-line.up { color: var(--nfc-up-color, #ff9800); }
@@ -859,13 +1028,20 @@ class NetworkFlowCard extends HTMLElement {
 
       .link-label {
         position: absolute;
-        transform: translate(6px, -50%);
+        transform: translate(11px, -50%);
         display: flex;
         flex-direction: column;
+        align-items: flex-start;
         font-size: 10px;
         line-height: 13px;
         white-space: nowrap;
         pointer-events: none;
+      }
+      .link-label.end { transform: translate(11px, -100%); }
+      .link-label.above { transform: translate(-50%, -100%); align-items: center; }
+      .link-label > span {
+        padding: 0 3px;
+        background: var(--card-background-color, var(--ha-card-background, #fff));
       }
       .link-label .link-name { color: var(--secondary-text-color); }
       .link-label .rate::before { margin-right: 2px; font-size: 10px; }
