@@ -8,28 +8,33 @@ travel along each lane at a speed that tracks the actual throughput.
 It reads plain Home Assistant sensors, so any integration that exposes a rate
 works — it isn't tied to any one networking vendor.
 
+![The example network below, in the light and the dark theme](https://raw.githubusercontent.com/potat0man/home-assistant-network-flow-card/main/images/card.png)
+
 No dependencies and no build step — it's a single vanilla web component.
 
 ## Install
 
-### HACS (custom repository)
+Open **Marketplace** (**HACS** before Home Assistant 2026.11) → three dots →
+**Custom repositories**, add `potat0man/home-assistant-network-flow-card` with
+the category **Dashboard**, install it and reload the browser page.
 
-1. HACS → three-dot menu → **Custom repositories**
-2. Add `https://github.com/<your-username>/home-assistant-network-flow-card`
-   with category **Dashboard**
-3. Install, then hard-refresh your browser
+Manual: copy `network-flow-card.js` from the
+[latest release](https://github.com/potat0man/home-assistant-network-flow-card/releases/latest)
+to `/config/www/`. Then go to Settings → Dashboards → three dots →
+**Resources** and add `/local/network-flow-card.js` as a **JavaScript Module**.
 
-### Manual
+## Set up
 
-1. Copy `dist/network-flow-card.js` to `/config/www/`
-2. Settings → Dashboards → three-dot menu → **Resources** → Add resource
-   - URL `/local/network-flow-card.js`
-   - Type **JavaScript Module**
-3. Hard-refresh your browser
+Edit a dashboard, choose **Add card** and pick **Network Flow Card**. Add your
+devices, then the links between them. Links refer to devices by their ID. The
+preview shows the result as you go.
+
+The editor needs Home Assistant 2025.7 or newer. Before that, or if you prefer
+it, write the card in YAML.
 
 ## Example
 
-The topology below is the internet into two ISP modems (one wired, one
+The topology in the picture is the internet into two ISP modems (one wired, one
 cellular) into a router, down through a switch to a wired access point, a
 server, a desktop PC and a second switch, out to two mesh access points, and
 finally a third switch hanging off one of them.
@@ -143,7 +148,7 @@ links:
 | `width` | `520` | Internal design width in px. The card scales to fit its column. |
 | `node_radius` | `34` | Node circle radius in px. |
 | `row_gap` | `56` | Vertical space between levels in px. |
-| `column_gap` | `8` | Horizontal space between neighbouring nodes in px. A node's caption is 128px wide, so this is the space between captions, not between circles. The card widens to fit and then scales to your column, so a bigger gap draws everything slightly smaller. |
+| `column_gap` | `8` | Horizontal space between neighbouring nodes in px. A node's caption is 128px wide, so this is the space between captions, not between circles. The card widens to fit and then scales to your column, so a bigger gap draws everything slightly smaller. A network too wide for the screen scrolls sideways. |
 
 ### Nodes
 
@@ -157,7 +162,7 @@ links:
 | `color` | by type | Any CSS colour. |
 | `download` / `upload` | — | Rate sensors. Shown inside the circle and used to animate links that don't define their own. |
 | `latency` | — | Sensor in ms, shown under the name. |
-| `secondary` | — | Any entity. Shown inside the circle if the node has no rates, otherwise as an extra line below the name. |
+| `secondary` | — | Any entity. Shown inside the circle if the node has no rates, otherwise as an extra line below the name. Uses the entity's display precision, or one decimal if it has none. |
 | `secondary_unit` | entity's unit | Overrides the unit on that line. |
 | `state` | — | Entity that says whether the device is up. `off`, `unavailable`, `unknown`, `disconnected`, `offline`, `down` or `not_home` fades the node and stops its links. |
 | `entity` | first sensor | Entity opened when the circle is tapped. |
@@ -186,8 +191,8 @@ Anything unrecognised falls back to `mdi:lan-connect` in grey; use `icon:` and
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `from` / `to` | required | Node ids. Linking two nodes on the same level draws a horizontal pair of lanes instead of a vertical one. |
-| `download` / `upload` | inherited | Rate sensors for this link. When omitted the card falls back to the `to` node's sensors, then the `from` node's. |
+| `from` / `to` | required | Node ids, in either order. Linking two nodes on the same level draws a horizontal pair of lanes instead of a vertical one. |
+| `download` / `upload` | inherited | Rate sensors for this link. When omitted the card falls back to the sensors of the lower node, then the upper one. On the same level that is `to`, then `from`. |
 | `wireless` | `false` | Draws the lanes dashed. |
 | `label` | — | Small caption next to the link. |
 | `max_speed` | node values | Full-speed reference for this link. |
@@ -211,6 +216,7 @@ download:
 ```
 
 `attribute:` is also supported, for sensors that keep the rate in an attribute.
+A card that uses the long form can only be edited in YAML.
 
 ### Theming
 
@@ -239,6 +245,13 @@ and `upload` at the derivative sensors.
 WAN links usually work out of the box, because most modem and gateway
 integrations expose an instantaneous rate.
 
+## Development
+
+Run the tests with `node --test`; they need Node.js 20 or newer and nothing else.
+
+To release, run the Release workflow with a version like `2026.12.25.0630`. It
+runs the tests, sets the version in the card, and publishes the GitHub release.
+
 ## License
 
-MIT
+[MIT](LICENSE)

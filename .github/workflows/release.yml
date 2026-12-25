@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 2026.12.25.0630"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test
+        run: node --test
+
+      - name: Set the version and tag it
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION="${INPUT_VERSION//[[:space:]]/}"
+          VERSION="${VERSION#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error::Invalid version '$VERSION', expected e.g. 2026.12.25.0630"
+            exit 1
+          fi
+          sed -i "s/^const CARD_VERSION = .*/const CARD_VERSION = \"$VERSION\";/" dist/network-flow-card.js
+          grep -q "^const CARD_VERSION = \"$VERSION\";$" dist/network-flow-card.js
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git commit -am "Bump version to $VERSION"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+          fi
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.tag }}
+          files: dist/network-flow-card.js
+          generate_release_notes: true
